@@ -6,8 +6,17 @@ import { api, ApiRequestError } from "@/lib/api";
 
 const GITHUB_API_VERSION = "2022-11-28";
 const GITHUB_API_TIMEOUT_MS = 12_000;
+const PLUGIN_CDN_TIMEOUT_MS = 10_000;
+export const DEFAULT_PLUGIN_PACKAGE_CDN_ORIGIN = "https://plugins.edgeever.org";
+const MAX_MANIFEST_JSON_BYTES = 256 * 1024;
 const MAX_MAIN_JS_BYTES = 5 * 1024 * 1024;
 const MAX_STYLES_CSS_BYTES = 1024 * 1024;
+const MAX_ASSET_BYTES = {
+  "manifest.json": MAX_MANIFEST_JSON_BYTES,
+  "main.js": MAX_MAIN_JS_BYTES,
+  "styles.css": MAX_STYLES_CSS_BYTES,
+} as const;
+const SEMVER_TAG_PATTERN = /^v?(\d+\.\d+\.\d+(?:-[0-9a-z.-]+)?)$/i;
 const GITHUB_UNREACHABLE_MESSAGE =
   "Could not read this GitHub plugin from this device or your EdgeEver instance.";
 
@@ -203,8 +212,71 @@ export type GithubAssetDownloader = (
   asset: GithubReleaseAsset,
 ) => Promise<ArrayBuffer>;
 
-const downloadGithubAssetThroughApi: GithubAssetDownloader = async (coordinates, releaseTag, asset) => {
+export const buildPluginPackageCdnUrl = (
+  coordinates: Pick<GithubRepositoryCoordinates, "owner" | "repository">,
+  releaseTag: string,
+  assetName: "manifest.json" | "main.js" | "styles.css",
+  cdnOrigin = DEFAULT_PLUGIN_PACKAGE_CDN_ORIGIN,
+): string | null => {
+  const normalizedOrigin = cdnOrigin.trim().replace(/\/+$/, "");
+  if (!normalizedOrigin) return null;
+  const match = SEMVER_TAG_PATTERN.exec(releaseTag.trim());
+  if (!match) return null;
+  const version = match[1];
+  const owner = coordinates.owner.toLocaleLowerCase();
+  const repository = coordinates.repository.toLocaleLowerCase();
+  return `${normalizedOrigin}/packages/${encodeURIComponent(owner)}/${encodeURIComponent(repository)}/${encodeURIComponent(version)}/${encodeURIComponent(assetName)}`;
+};
+
+const downloadGithubAssetFromCdn = async (
+  coordinates: GithubRepositoryCoordinates,
+  releaseTag: string,
+  assetName: "manifest.json" | "main.js" | "styles.css",
+  request: typeof fetch | undefined,
+  cdnOrigin: string,
+): Promise<ArrayBuffer | null> => {
+  if (!request) return null;
+  const url = buildPluginPackageCdnUrl(coordinates, releaseTag, assetName, cdnOrigin);
+  if (!url) return null;
+  try {
+    const response = await request(url, {
+      cache: "default",
+      credentials: "omit",
+      signal: AbortSignal.timeout(PLUGIN_CDN_TIMEOUT_MS),
+    });
+    if (!response.ok) return null;
+    const maximumBytes = MAX_ASSET_BYTES[assetName];
+    const declaredSize = Number(response.headers.get("content-length") ?? 0);
+    if (declaredSize > maximumBytes) return null;
+    const buffer = await response.arrayBuffer();
+    if (buffer.byteLength > maximumBytes) return null;
+    return buffer;
+  } catch {
+    return null;
+  }
+};
+
+export const createGithubAssetDownloader = ({
+  request,
+  cdnOrigin = DEFAULT_PLUGIN_PACKAGE_CDN_ORIGIN,
+}: {
+  request?: typeof fetch;
+  cdnOrigin?: string;
+} = {}): GithubAssetDownloader => async (coordinates, releaseTag, asset) => {
   const assetName = asset.name as "manifest.json" | "main.js" | "styles.css";
+  const cdnFetch = request
+    ?? (typeof window !== "undefined" && typeof window.fetch === "function"
+      ? window.fetch.bind(window)
+      : undefined);
+  const fromCdn = await downloadGithubAssetFromCdn(
+    coordinates,
+    releaseTag,
+    assetName,
+    cdnFetch,
+    cdnOrigin,
+  );
+  if (fromCdn) return fromCdn;
+
   const download = async () => {
     if (asset.id > 0) {
       try {
@@ -229,11 +301,15 @@ const downloadGithubAssetThroughApi: GithubAssetDownloader = async (coordinates,
     return await download();
   } catch (error) {
     if (isGithubUnreachableError(error)) {
-      throw new Error(`Could not download ${assetName} from your EdgeEver instance.`);
+      throw new Error(
+        `Could not download ${assetName} from your EdgeEver instance (connection lost or timed out). Check your network or server GitHub access.`,
+      );
     }
     throw error;
   }
 };
+
+const downloadGithubAssetThroughApi: GithubAssetDownloader = createGithubAssetDownloader();
 
 const downloadAsset = async (
   coordinates: GithubRepositoryCoordinates,

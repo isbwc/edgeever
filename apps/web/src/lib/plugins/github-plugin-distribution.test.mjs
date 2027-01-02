@@ -1,5 +1,15 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { downloadGithubExtension, downloadPinnedGithubExtension, loadGithubInstallableManifest, loadGithubRepositoryManifest, parseGithubRepositoryUrl, sha256Hex } from "./github-plugin-distribution.ts";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
+import {
+  buildPluginPackageCdnUrl,
+  createGithubAssetDownloader,
+  downloadGithubExtension,
+  downloadPinnedGithubExtension,
+  loadGithubInstallableManifest,
+  loadGithubRepositoryManifest,
+  parseGithubRepositoryUrl,
+  sha256Hex,
+} from "./github-plugin-distribution.ts";
+import { api } from "../api.ts";
 import { createHash } from "node:crypto";
 import { verifyCommunityRegistrySignature } from "./community-registry-keys.ts";
 import { stubUnavailableGithubInstance } from "./github-plugin-test-api.mjs";
@@ -290,6 +300,97 @@ describe("GitHub plugin distribution", () => {
     });
 
     expect(downloaded.manifest.version).toBe("0.5.4");
+  });
+
+  test("builds canonical lowercase plugin CDN URLs and strips a leading v tag prefix", () => {
+    expect(buildPluginPackageCdnUrl(
+      { owner: "Tianma-IF", repository: "EdgeEver-AI-Memory" },
+      "v0.3.0",
+      "main.js",
+    )).toBe("https://plugins.edgeever.org/packages/tianma-if/edgeever-ai-memory/0.3.0/main.js");
+    expect(buildPluginPackageCdnUrl(
+      { owner: "tianma-if", repository: "edgeever-ai-memory" },
+      "0.3.0",
+      "manifest.json",
+    )).toBe("https://plugins.edgeever.org/packages/tianma-if/edgeever-ai-memory/0.3.0/manifest.json");
+    expect(buildPluginPackageCdnUrl(
+      { owner: "tianma-if", repository: "edgeever-ai-memory" },
+      "../latest",
+      "manifest.json",
+    )).toBeNull();
+  });
+
+  test("downloads plugin assets directly from plugins.edgeever.org CDN without calling the EdgeEver instance", async () => {
+    const cdnCalls = [];
+    const instanceSpy = spyOn(api, "downloadGithubPluginAsset").mockImplementation(async () => {
+      throw new Error("Instance backend should not be called when CDN succeeds");
+    });
+    try {
+      const downloader = createGithubAssetDownloader({
+        request: async (input) => {
+          cdnCalls.push(String(input));
+          return new Response("export default { activate() {} };", {
+            status: 200,
+            headers: { "content-length": "33" },
+          });
+        },
+      });
+      const buffer = await downloader(
+        { owner: "tianma-if", repository: "edgeever-ai-memory", repositoryUrl: "https://github.com/tianma-if/edgeever-ai-memory" },
+        "v0.3.0",
+        { id: 0, name: "main.js", size: 0, url: "", browser_download_url: "" },
+      );
+      expect(new TextDecoder().decode(buffer)).toBe("export default { activate() {} };");
+      expect(cdnCalls).toEqual(["https://plugins.edgeever.org/packages/tianma-if/edgeever-ai-memory/0.3.0/main.js"]);
+      expect(instanceSpy).not.toHaveBeenCalled();
+    } finally {
+      instanceSpy.mockRestore();
+    }
+  });
+
+  test("falls back to the EdgeEver instance proxy when CDN returns 404 or fails", async () => {
+    const cdnCalls = [];
+    const instanceSpy = spyOn(api, "downloadGithubPluginAsset").mockImplementation(async () =>
+      new TextEncoder().encode("{\"version\":\"1.0.0\"}").buffer,
+    );
+    try {
+      const downloader = createGithubAssetDownloader({
+        request: async (input) => {
+          cdnCalls.push(String(input));
+          return new Response("missing", { status: 404 });
+        },
+      });
+      const buffer = await downloader(
+        { owner: "custom", repository: "my-plugin", repositoryUrl: "https://github.com/custom/my-plugin" },
+        "1.0.0",
+        { id: 0, name: "manifest.json", size: 0, url: "", browser_download_url: "" },
+      );
+      expect(new TextDecoder().decode(buffer)).toBe("{\"version\":\"1.0.0\"}");
+      expect(cdnCalls).toEqual(["https://plugins.edgeever.org/packages/custom/my-plugin/1.0.0/manifest.json"]);
+      expect(instanceSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      instanceSpy.mockRestore();
+    }
+  });
+
+  test("reports a clear diagnostic error when both CDN and instance fallback lose connection", async () => {
+    const instanceSpy = spyOn(api, "downloadGithubPluginAsset").mockImplementation(async () => {
+      throw new TypeError("Failed to fetch");
+    });
+    try {
+      const downloader = createGithubAssetDownloader({
+        request: async () => {
+          throw new TypeError("Failed to fetch");
+        },
+      });
+      await expect(downloader(
+        { owner: "custom", repository: "my-plugin", repositoryUrl: "https://github.com/custom/my-plugin" },
+        "1.0.0",
+        { id: 0, name: "manifest.json", size: 0, url: "", browser_download_url: "" },
+      )).rejects.toThrow("connection lost or timed out");
+    } finally {
+      instanceSpy.mockRestore();
+    }
   });
 });
 

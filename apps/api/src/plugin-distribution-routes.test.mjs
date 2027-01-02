@@ -356,6 +356,50 @@ describe("GitHub plugin release asset proxy", () => {
       sourceRevision: commitSha,
     });
   });
+
+  test("aborts hung GitHub asset downloads on timeout without serially retrying dead hosts", async () => {
+    const calls = [];
+    await expect(downloadGithubReleaseAssetByTag({
+      owner: "example",
+      repository: "edgeever-plugin",
+      releaseTag: "0.3.0",
+      assetName: "manifest.json",
+      timeoutMs: 25,
+      request: async (input, init) => {
+        calls.push(String(input));
+        return new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(init.signal.reason), { once: true });
+        });
+      },
+    })).rejects.toThrow("Timed out while downloading manifest.json from GitHub");
+
+    // Tried github.com once (skipped duplicate tag on timed-out host) and api.github.com once.
+    expect(calls).toEqual([
+      "https://github.com/example/edgeever-plugin/releases/download/0.3.0/manifest.json",
+      "https://api.github.com/repos/example/edgeever-plugin/releases/tags/0.3.0",
+    ]);
+  });
+});
+
+test("returns HTTP 504 JSON when GitHub asset proxy times out instead of dropping the connection", async () => {
+  const { Hono } = await import("hono");
+  const { registerPluginDistributionRoutes } = await import("./plugin-distribution-routes.ts");
+  const original = globalThis.fetch;
+  globalThis.fetch = async () => {
+    const error = new DOMException("The operation timed out.", "TimeoutError");
+    throw error;
+  };
+  try {
+    const app = new Hono();
+    registerPluginDistributionRoutes(app);
+    const response = await app.request("/api/v1/plugins/github/example/edgeever-plugin/releases/0.3.0/assets/manifest.json");
+    expect(response.status).toBe(504);
+    const payload = await response.json();
+    expect(payload.error?.code).toBe("github_upstream_timeout");
+    expect(payload.error?.message).toContain("HTTP_PROXY/HTTPS_PROXY");
+  } finally {
+    globalThis.fetch = original;
+  }
 });
 
 test("coalesces concurrent public manifest lookups before writing the existing cache", async () => {

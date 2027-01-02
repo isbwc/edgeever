@@ -9,6 +9,7 @@ import {
 import { apiError, badRequest, notFound } from "./http-errors";
 
 const GITHUB_API_VERSION = "2022-11-28";
+export const GITHUB_UPSTREAM_TIMEOUT_MS = 15_000;
 const OWNER_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,38})$/i;
 const REPOSITORY_PATTERN = /^[a-z0-9._-]+$/i;
 const ASSET_ID_PATTERN = /^\d+$/;
@@ -37,27 +38,74 @@ const readBoundedAsset = async (response: Response, assetName: SupportedPluginAs
   return buffer;
 };
 
+const isUpstreamTimeoutError = (error: unknown) =>
+  (error instanceof GithubUpstreamError && error.status === 504)
+  || (error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError"));
+
+const isUpstreamNetworkFailure = (error: unknown) =>
+  error instanceof TypeError || isUpstreamTimeoutError(error);
+
+const buildUpstreamSignal = (timeoutMs: number, signal?: AbortSignal) => {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  return signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+};
+
+const fetchGithubUpstream = async (
+  request: typeof fetch,
+  url: string,
+  init: RequestInit,
+  { timeoutMs = GITHUB_UPSTREAM_TIMEOUT_MS, signal, label = "GitHub" }: {
+    timeoutMs?: number;
+    signal?: AbortSignal;
+    label?: string;
+  } = {},
+) => {
+  try {
+    return await request(url, {
+      ...init,
+      signal: buildUpstreamSignal(timeoutMs, signal),
+    });
+  } catch (error) {
+    if (error instanceof Error && (error.name === "TimeoutError" || (error.name === "AbortError" && !signal?.aborted))) {
+      throw new GithubUpstreamError(
+        `Timed out while requesting ${label} from GitHub. Check your EdgeEver server's network connection or HTTP_PROXY/HTTPS_PROXY settings.`,
+        504,
+      );
+    }
+    throw error;
+  }
+};
+
 export const downloadGithubReleaseAsset = async ({
   owner,
   repository,
   assetId,
   assetName,
   request = fetch,
+  timeoutMs = GITHUB_UPSTREAM_TIMEOUT_MS,
+  signal,
 }: {
   owner: string;
   repository: string;
   assetId: string;
   assetName: SupportedPluginAssetName;
   request?: typeof fetch;
+  timeoutMs?: number;
+  signal?: AbortSignal;
 }) => {
-  const response = await request(`https://api.github.com/repos/${owner}/${repository}/releases/assets/${assetId}`, {
-    redirect: "follow",
-    headers: {
-      Accept: "application/octet-stream",
-      "User-Agent": "EdgeEver",
-      "X-GitHub-Api-Version": GITHUB_API_VERSION,
+  const response = await fetchGithubUpstream(
+    request,
+    `https://api.github.com/repos/${owner}/${repository}/releases/assets/${assetId}`,
+    {
+      redirect: "follow",
+      headers: {
+        Accept: "application/octet-stream",
+        "User-Agent": "EdgeEver",
+        "X-GitHub-Api-Version": GITHUB_API_VERSION,
+      },
     },
-  });
+    { timeoutMs, signal, label: assetName },
+  );
   return readBoundedAsset(response, assetName);
 };
 
@@ -74,26 +122,38 @@ export const readGithubRepositoryManifestText = async ({
   owner,
   repository,
   request = fetch,
+  timeoutMs = GITHUB_UPSTREAM_TIMEOUT_MS,
+  signal,
 }: {
   owner: string;
   repository: string;
   request?: typeof fetch;
+  timeoutMs?: number;
+  signal?: AbortSignal;
 }) => {
   if (!hasValidRepositoryCoordinates(owner, repository)) throw new Error("Invalid GitHub repository coordinates.");
-  const response = await request(`https://api.github.com/repos/${owner}/${repository}/contents/manifest.json`, {
-    headers: {
-      Accept: "application/vnd.github.raw+json",
-      "User-Agent": "EdgeEver",
-      "X-GitHub-Api-Version": GITHUB_API_VERSION,
+  const response = await fetchGithubUpstream(
+    request,
+    `https://api.github.com/repos/${owner}/${repository}/contents/manifest.json`,
+    {
+      headers: {
+        Accept: "application/vnd.github.raw+json",
+        "User-Agent": "EdgeEver",
+        "X-GitHub-Api-Version": GITHUB_API_VERSION,
+      },
     },
-  });
+    { timeoutMs, signal, label: "manifest.json" },
+  );
   if (response.status === 404) throw new GithubUpstreamError("Repository manifest was not found.", 404);
   if (!response.ok) {
     if (response.status === 403 || response.status === 429) {
       for (const ref of ["HEAD", "main", "master"] as const) {
-        const raw = await request(`https://raw.githubusercontent.com/${owner}/${repository}/${ref}/manifest.json`, {
-          headers: { "User-Agent": "EdgeEver" },
-        });
+        const raw = await fetchGithubUpstream(
+          request,
+          `https://raw.githubusercontent.com/${owner}/${repository}/${ref}/manifest.json`,
+          { headers: { "User-Agent": "EdgeEver" } },
+          { timeoutMs, signal, label: "manifest.json" },
+        );
         if (raw.ok) {
           const text = await raw.text();
           if (new TextEncoder().encode(text).byteLength > ASSET_LIMITS["manifest.json"]) {
@@ -128,19 +188,25 @@ export const readGithubLatestReleaseManifestText = async ({
   owner,
   repository,
   request = fetch,
+  timeoutMs = GITHUB_UPSTREAM_TIMEOUT_MS,
+  signal,
 }: {
   owner: string;
   repository: string;
   request?: typeof fetch;
+  timeoutMs?: number;
+  signal?: AbortSignal;
 }) => {
   if (!hasValidRepositoryCoordinates(owner, repository)) throw new Error("Invalid GitHub repository coordinates.");
   try {
-    const response = await request(
+    const response = await fetchGithubUpstream(
+      request,
       `https://github.com/${owner}/${repository}/releases/latest/download/manifest.json`,
       {
         redirect: "follow",
         headers: { "User-Agent": "EdgeEver" },
       },
+      { timeoutMs, signal, label: "manifest.json" },
     );
     if (response.ok) return assertManifestSize(await response.text());
   } catch (error) {
@@ -148,13 +214,18 @@ export const readGithubLatestReleaseManifestText = async ({
   }
 
   try {
-    const response = await request(`https://api.github.com/repos/${owner}/${repository}/releases/latest`, {
-      headers: {
-        Accept: "application/vnd.github+json",
-        "User-Agent": "EdgeEver",
-        "X-GitHub-Api-Version": GITHUB_API_VERSION,
+    const response = await fetchGithubUpstream(
+      request,
+      `https://api.github.com/repos/${owner}/${repository}/releases/latest`,
+      {
+        headers: {
+          Accept: "application/vnd.github+json",
+          "User-Agent": "EdgeEver",
+          "X-GitHub-Api-Version": GITHUB_API_VERSION,
+        },
       },
-    });
+      { timeoutMs, signal, label: "latest release" },
+    );
     if (response.ok) {
       const release = await response.json() as { tag_name?: unknown };
       if (typeof release.tag_name === "string" && RELEASE_TAG_PATTERN.test(release.tag_name)) {
@@ -164,6 +235,8 @@ export const readGithubLatestReleaseManifestText = async ({
           releaseTag: release.tag_name,
           assetName: "manifest.json",
           request,
+          timeoutMs,
+          signal,
         });
         return assertManifestSize(new TextDecoder().decode(buffer));
       }
@@ -172,7 +245,7 @@ export const readGithubLatestReleaseManifestText = async ({
     if (!isRetriableGithubLookupError(error)) throw error;
   }
 
-  return readGithubRepositoryManifestText({ owner, repository, request });
+  return readGithubRepositoryManifestText({ owner, repository, request, timeoutMs, signal });
 };
 
 export const readGithubReleaseByTag = async ({
@@ -180,16 +253,21 @@ export const readGithubReleaseByTag = async ({
   repository,
   releaseTag,
   request = fetch,
+  timeoutMs = GITHUB_UPSTREAM_TIMEOUT_MS,
+  signal,
 }: {
   owner: string;
   repository: string;
   releaseTag: string;
   request?: typeof fetch;
+  timeoutMs?: number;
+  signal?: AbortSignal;
 }) => {
   if (!hasValidRepositoryCoordinates(owner, repository) || !RELEASE_TAG_PATTERN.test(releaseTag)) {
     throw new Error("Invalid GitHub release coordinates.");
   }
-  const response = await request(
+  const response = await fetchGithubUpstream(
+    request,
     `https://api.github.com/repos/${owner}/${repository}/releases/tags/${encodeURIComponent(releaseTag)}`,
     {
       headers: {
@@ -198,15 +276,21 @@ export const readGithubReleaseByTag = async ({
         "X-GitHub-Api-Version": GITHUB_API_VERSION,
       },
     },
+    { timeoutMs, signal, label: `release ${releaseTag}` },
   );
   if (response.status === 404) throw new GithubUpstreamError("GitHub release was not found.", 404);
   if (response.status === 403 || response.status === 429) {
     const publicUrl = `https://github.com/${owner}/${repository}/releases/download/${releaseTag}/manifest.json`;
     try {
-      const publicManifest = await request(publicUrl, {
-        redirect: "follow",
-        headers: { "User-Agent": "EdgeEver" },
-      });
+      const publicManifest = await fetchGithubUpstream(
+        request,
+        publicUrl,
+        {
+          redirect: "follow",
+          headers: { "User-Agent": "EdgeEver" },
+        },
+        { timeoutMs, signal, label: "manifest.json" },
+      );
       if (publicManifest.ok) {
         return {
           tag_name: releaseTag,
@@ -279,6 +363,9 @@ export const readGithubSubmissionMetadata = async ({
 
 const githubUpstreamError = (context: Parameters<typeof apiError>[0], error: unknown) => {
   if (error instanceof GithubUpstreamError && error.status === 404) return notFound(context, error.message);
+  if (error instanceof GithubUpstreamError && error.status === 504) {
+    return apiError(context, "github_upstream_timeout", error.message, 504);
+  }
   return apiError(
     context,
     "github_metadata_request_failed",
@@ -305,12 +392,16 @@ export const downloadGithubReleaseAssetByTag = async ({
   releaseTag,
   assetName,
   request = fetch,
+  timeoutMs = GITHUB_UPSTREAM_TIMEOUT_MS,
+  signal,
 }: {
   owner: string;
   repository: string;
   releaseTag: string;
   assetName: SupportedPluginAssetName;
   request?: typeof fetch;
+  timeoutMs?: number;
+  signal?: AbortSignal;
 }) => {
   if (!hasValidRepositoryCoordinates(owner, repository) || !RELEASE_TAG_PATTERN.test(releaseTag)) {
     throw new Error("Invalid GitHub release coordinates.");
@@ -320,20 +411,28 @@ export const downloadGithubReleaseAssetByTag = async ({
   for (const tag of tags) {
     const url = `https://github.com/${owner}/${repository}/releases/download/${tag}/${assetName}`;
     try {
-      const response = await request(url, {
-        redirect: "follow",
-        headers: { "User-Agent": "EdgeEver" },
-      });
+      const response = await fetchGithubUpstream(
+        request,
+        url,
+        {
+          redirect: "follow",
+          headers: { "User-Agent": "EdgeEver" },
+        },
+        { timeoutMs, signal, label: assetName },
+      );
       return await readBoundedAsset(response, assetName);
     } catch (error) {
       lastError = error;
       if (error instanceof Error && error.message.includes("exceeds the allowed package size")) throw error;
+      if (signal?.aborted) throw error;
+      // Avoid serially stalling across duplicate tags on the same unreachable github.com host.
+      if (isUpstreamNetworkFailure(error)) break;
     }
   }
 
   for (const tag of tags) {
     try {
-      const release = await readGithubReleaseByTag({ owner, repository, releaseTag: tag, request });
+      const release = await readGithubReleaseByTag({ owner, repository, releaseTag: tag, request, timeoutMs, signal });
       const asset = release.assets.find((candidate) => candidate.name === assetName);
       if (!asset) {
         lastError = new GithubUpstreamError(`GitHub Release ${tag} is missing ${assetName}.`, 404);
@@ -345,10 +444,25 @@ export const downloadGithubReleaseAssetByTag = async ({
         assetId: String(asset.id),
         assetName,
         request,
+        timeoutMs,
+        signal,
       });
     } catch (error) {
       lastError = error;
-      if (!(error instanceof GithubUpstreamError && error.status === 404)) throw error;
+      if (error instanceof GithubUpstreamError && error.status === 404) continue;
+      if (isUpstreamTimeoutError(error)) {
+        throw new GithubUpstreamError(
+          `Timed out while downloading ${assetName} from GitHub. Check your EdgeEver server's network connection or HTTP_PROXY/HTTPS_PROXY settings.`,
+          504,
+        );
+      }
+      if (error instanceof TypeError) {
+        throw new GithubUpstreamError(
+          `Could not connect to GitHub to download ${assetName}. Check your EdgeEver server's network connection or HTTP_PROXY/HTTPS_PROXY settings.`,
+          502,
+        );
+      }
+      throw error;
     }
   }
 
@@ -486,7 +600,9 @@ export const registerPluginDistributionRoutes = (app: Hono<AppEnv>) => {
     }
     const cacheKey = `latest:${owner}/${repository}`;
     try {
-      const text = await loadCachedPluginManifest(cacheKey, () => readGithubLatestReleaseManifestText({ owner, repository }));
+      const text = await loadCachedPluginManifest(cacheKey, () =>
+        readGithubLatestReleaseManifestText({ owner, repository, signal: context.req.raw.signal }),
+      );
       return respondWithGithubManifestText(context, text);
     } catch (error) {
       return githubUpstreamError(context, error);
@@ -501,7 +617,9 @@ export const registerPluginDistributionRoutes = (app: Hono<AppEnv>) => {
     }
     const cacheKey = `branch:${owner}/${repository}`;
     try {
-      const text = await loadCachedPluginManifest(cacheKey, () => readGithubRepositoryManifestText({ owner, repository }));
+      const text = await loadCachedPluginManifest(cacheKey, () =>
+        readGithubRepositoryManifestText({ owner, repository, signal: context.req.raw.signal }),
+      );
       return respondWithGithubManifestText(context, text);
     } catch (error) {
       return githubUpstreamError(context, error);
@@ -532,7 +650,7 @@ export const registerPluginDistributionRoutes = (app: Hono<AppEnv>) => {
       return badRequest(context, "Invalid GitHub release coordinates.");
     }
     try {
-      const release = await readGithubReleaseByTag({ owner, repository, releaseTag });
+      const release = await readGithubReleaseByTag({ owner, repository, releaseTag, signal: context.req.raw.signal });
       context.header("Cache-Control", "private, max-age=60");
       return context.json(release);
     } catch (error) {
@@ -556,13 +674,14 @@ export const registerPluginDistributionRoutes = (app: Hono<AppEnv>) => {
         repository,
         releaseTag,
         assetName: assetName as SupportedPluginAssetName,
+        signal: context.req.raw.signal,
       });
       return context.body(buffer, 200, {
         "Cache-Control": "private, max-age=300",
         "Content-Type": "application/octet-stream",
       });
     } catch (error) {
-      if (error instanceof GithubUpstreamError && error.status === 404) {
+      if (error instanceof GithubUpstreamError && (error.status === 404 || error.status === 504)) {
         return githubUpstreamError(context, error);
       }
       return apiError(
@@ -590,12 +709,16 @@ export const registerPluginDistributionRoutes = (app: Hono<AppEnv>) => {
         repository,
         assetId,
         assetName: assetName as SupportedPluginAssetName,
+        signal: context.req.raw.signal,
       });
       return context.body(buffer, 200, {
         "Cache-Control": "private, max-age=86400, immutable",
         "Content-Type": "application/octet-stream",
       });
     } catch (error) {
+      if (error instanceof GithubUpstreamError && error.status === 504) {
+        return githubUpstreamError(context, error);
+      }
       return apiError(
         context,
         "github_asset_download_failed",
